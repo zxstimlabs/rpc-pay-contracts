@@ -1,0 +1,26 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+remappings = [
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "forge-std/=lib/forge-std/src/",
+]
+
+# Pinned: the bytecode verified on the block explorers must be reproducible.
+solc_version = "0.8.39"
+# Cancun runs on Ethereum, Base and Arbitrum (mainnets and Sepolia testnets).
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 10000
+
+[profile.default.fuzz]
+runs = 1000
+
+[profile.ci.fuzz]
+runs = 10000
+
+[fmt]
+line_length = 100
+
+# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
