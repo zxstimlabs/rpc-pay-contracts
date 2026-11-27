@@ -114,4 +114,4 @@ give the deployed address and its deployment block to the RPC server's configura
 
 ## License
 
-The source files carry `SPDX-License-Identifier: MIT`. (No LICENSE file yet.)
+MIT — see [LICENSE](LICENSE). Every source file carries `SPDX-License-Identifier: MIT`.
