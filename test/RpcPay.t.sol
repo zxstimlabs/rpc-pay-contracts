@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.39;
+
+import {Test} from "forge-std/Test.sol";
+import {RpcPay} from "../src/RpcPay.sol";
+import {MockUSDT} from "./mocks/MockUSDT.sol";
+import {Mock18Decimals, MockUSDC, RejectingTreasury} from "./mocks/Mocks.sol";
+
+contract RpcPayTest is Test {
+    RpcPay internal rpcPay;
+    MockUSDC internal usdc;
+    MockUSDT internal usdt;
+
+    address internal treasury = makeAddr("treasury");
+    address internal payer = makeAddr("payer");
+    bytes32 internal constant MEMO = keccak256("memo");
+
+    uint256[6] internal ethTiers =
+        [uint256(0.001 ether), 0.002 ether, 0.005 ether, 0.01 ether, 0.02 ether, 0.05 ether];
+    uint256[5] internal stableTiers = [uint256(2e6), 5e6, 10e6, 50e6, 100e6];
+
+    function setUp() public {
+        usdc = new MockUSDC();
+        usdt = new MockUSDT();
+        rpcPay = new RpcPay(treasury, address(usdc), address(usdt));
+    }
+
+    // --- constructor -------------------------------------------------------
+
+    function test_constructor_setsImmutables() public view {
+        assertEq(rpcPay.TREASURY(), treasury);
+        assertEq(rpcPay.TOKEN_A(), address(usdc));
+        assertEq(rpcPay.TOKEN_B(), address(usdt));
+        assertTrue(rpcPay.isAccepted(address(usdc)));
+        assertTrue(rpcPay.isAccepted(address(usdt)));
+    }
+
+    function test_constructor_revertsOnZeroTreasury() public {
+        vm.expectRevert(RpcPay.ZeroTreasury.selector);
+        new RpcPay(address(0), address(usdc), address(0));
+    }
+
+    function test_constructor_revertsOnDuplicateToken() public {
+        vm.expectRevert(RpcPay.DuplicateToken.selector);
+        new RpcPay(treasury, address(usdc), address(usdc));
+    }
+
+    function test_constructor_revertsOnWrongDecimals() public {
+        Mock18Decimals e18 = new Mock18Decimals();
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.WrongDecimals.selector, address(e18)));
+        new RpcPay(treasury, address(e18), address(0));
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.WrongDecimals.selector, address(e18)));
+        new RpcPay(treasury, address(usdc), address(e18));
+    }
+
+    function test_constructor_ethOnlyAndSingleToken() public {
+        RpcPay ethOnly = new RpcPay(treasury, address(0), address(0));
+        assertFalse(ethOnly.isAccepted(address(0)));
+        assertFalse(ethOnly.isAccepted(address(usdc)));
+
+        RpcPay single = new RpcPay(treasury, address(0), address(usdc));
+        assertTrue(single.isAccepted(address(usdc)));
+        assertFalse(single.isAccepted(address(0)));
+    }
+
+    // --- pay (ETH) ---------------------------------------------------------
+
+    function test_pay_everyEthTier() public {
+        uint256 total;
+        for (uint256 i; i < ethTiers.length; i++) {
+            uint256 amount = ethTiers[i];
+            bytes32 memo = keccak256(abi.encode("eth", i));
+            vm.deal(payer, amount);
+
+            vm.expectEmit(true, true, false, true, address(rpcPay));
+            emit RpcPay.Paid(memo, address(0), amount);
+            vm.prank(payer);
+            rpcPay.pay{value: amount}(memo);
+
+            total += amount;
+            assertEq(treasury.balance, total);
+            assertEq(address(rpcPay).balance, 0);
+            assertEq(payer.balance, 0);
+        }
+    }
+
+    function testFuzz_pay_rejectsNonTier(uint256 amount) public {
+        vm.assume(!rpcPay.isEthTier(amount));
+        vm.deal(payer, amount);
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.NotATier.selector, amount));
+        rpcPay.pay{value: amount}(MEMO);
+    }
+
+    function test_pay_revertsOnZeroMemo() public {
+        vm.deal(payer, 0.001 ether);
+        vm.prank(payer);
+        vm.expectRevert(RpcPay.ZeroMemo.selector);
+        rpcPay.pay{value: 0.001 ether}(bytes32(0));
+    }
+
+    function test_pay_revertsWhenTreasuryRejectsEth() public {
+        RpcPay picky = new RpcPay(address(new RejectingTreasury()), address(0), address(0));
+        vm.deal(payer, 0.001 ether);
+        vm.prank(payer);
+        vm.expectRevert(RpcPay.ForwardFailed.selector);
+        picky.pay{value: 0.001 ether}(MEMO);
+        assertEq(payer.balance, 0.001 ether);
+    }
+
+    function test_plainEthSend_reverts() public {
+        vm.deal(payer, 1 ether);
+        vm.startPrank(payer);
+        (bool ok,) = address(rpcPay).call{value: 0.001 ether}("");
+        assertFalse(ok, "plain send accepted");
+        (ok,) = address(rpcPay).call{value: 0.001 ether}(hex"deadbeef");
+        assertFalse(ok, "unknown selector accepted");
+        vm.stopPrank();
+        assertEq(payer.balance, 1 ether);
+        assertEq(address(rpcPay).balance, 0);
+    }
+
+    // --- payToken ----------------------------------------------------------
+
+    function test_payToken_everyStableTier_usdc() public {
+        _payEveryStableTier(address(usdc));
+    }
+
+    function test_payToken_everyStableTier_usdtLike() public {
+        _payEveryStableTier(address(usdt));
+    }
+
+    function _payEveryStableTier(address token) internal {
+        uint256 total;
+        for (uint256 i; i < stableTiers.length; i++) {
+            uint256 amount = stableTiers[i];
+            bytes32 memo = keccak256(abi.encode(token, i));
+            _mintAndApprove(token, amount);
+
+            vm.expectEmit(true, true, false, true, address(rpcPay));
+            emit RpcPay.Paid(memo, token, amount);
+            vm.prank(payer);
+            rpcPay.payToken(memo, token, amount);
+
+            total += amount;
+            assertEq(_balanceOf(token, treasury), total);
+            assertEq(_balanceOf(token, address(rpcPay)), 0);
+            assertEq(_balanceOf(token, payer), 0);
+        }
+    }
+
+    function testFuzz_payToken_rejectsNonTier(uint256 amount) public {
+        vm.assume(!rpcPay.isStableTier(amount));
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.NotATier.selector, amount));
+        rpcPay.payToken(MEMO, address(usdc), amount);
+    }
+
+    function test_payToken_revertsOnZeroMemo() public {
+        _mintAndApprove(address(usdc), 2e6);
+        vm.prank(payer);
+        vm.expectRevert(RpcPay.ZeroMemo.selector);
+        rpcPay.payToken(bytes32(0), address(usdc), 2e6);
+    }
+
+    function test_payToken_revertsOnUnacceptedToken() public {
+        MockUSDC other = new MockUSDC();
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.TokenNotAccepted.selector, address(other)));
+        rpcPay.payToken(MEMO, address(other), 2e6);
+
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.TokenNotAccepted.selector, address(0)));
+        rpcPay.payToken(MEMO, address(0), 2e6);
+    }
+
+    function test_payToken_revertsWithoutAllowance() public {
+        usdc.mint(payer, 2e6);
+        usdt.mint(payer, 2e6);
+        vm.startPrank(payer);
+        vm.expectRevert();
+        rpcPay.payToken(MEMO, address(usdc), 2e6);
+        vm.expectRevert("MockUSDT: allowance");
+        rpcPay.payToken(MEMO, address(usdt), 2e6);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(treasury), 0);
+        assertEq(usdt.balanceOf(treasury), 0);
+    }
+
+    // --- sweep -------------------------------------------------------------
+
+    function test_sweep_eth() public {
+        vm.deal(address(rpcPay), 1.5 ether); // e.g. from a selfdestruct or block reward
+        rpcPay.sweep(address(0));
+        assertEq(treasury.balance, 1.5 ether);
+        assertEq(address(rpcPay).balance, 0);
+    }
+
+    function test_sweep_tokens() public {
+        MockUSDC stray = new MockUSDC();
+        usdc.mint(address(rpcPay), 7e6); // someone used transfer() instead of payToken()
+        usdt.mint(address(rpcPay), 3e6);
+        stray.mint(address(rpcPay), 1e6);
+
+        vm.startPrank(makeAddr("anyone"));
+        rpcPay.sweep(address(usdc));
+        rpcPay.sweep(address(usdt));
+        rpcPay.sweep(address(stray));
+        vm.stopPrank();
+
+        assertEq(usdc.balanceOf(treasury), 7e6);
+        assertEq(usdt.balanceOf(treasury), 3e6);
+        assertEq(stray.balanceOf(treasury), 1e6);
+        assertEq(usdc.balanceOf(address(rpcPay)), 0);
+    }
+
+    function test_sweep_ethRevertsWhenTreasuryRejectsEth() public {
+        RpcPay picky = new RpcPay(address(new RejectingTreasury()), address(0), address(0));
+        vm.deal(address(picky), 1 ether);
+        vm.expectRevert(RpcPay.ForwardFailed.selector);
+        picky.sweep(address(0));
+    }
+
+    // --- tiers -------------------------------------------------------------
+
+    function test_tiers_exact() public view {
+        for (uint256 i; i < ethTiers.length; i++) {
+            assertTrue(rpcPay.isEthTier(ethTiers[i]));
+            assertFalse(rpcPay.isEthTier(ethTiers[i] - 1));
+            assertFalse(rpcPay.isEthTier(ethTiers[i] + 1));
+        }
+        for (uint256 i; i < stableTiers.length; i++) {
+            assertTrue(rpcPay.isStableTier(stableTiers[i]));
+            assertFalse(rpcPay.isStableTier(stableTiers[i] - 1));
+            assertFalse(rpcPay.isStableTier(stableTiers[i] + 1));
+        }
+        assertFalse(rpcPay.isEthTier(0));
+        assertFalse(rpcPay.isStableTier(0));
+    }
+
+    // --- memo model test vectors (the server's tests hard-code these) ------
+
+    function test_memoVectors() public pure {
+        bytes32 accountSecret = 0x1111111111111111111111111111111111111111111111111111111111111111;
+
+        bytes32 accountId = keccak256(abi.encodePacked("zxstim-rpc/account/v1", accountSecret));
+        assertEq(accountId, 0x0363c4eebeccc707e44b819fa9dfe2df56f4e9ed7b656c8580c0611c22a9df5f);
+
+        bytes32 secret0 =
+            keccak256(abi.encodePacked(accountSecret, "zxstim-rpc/pay/v1", uint256(0)));
+        assertEq(secret0, 0xac650f8aa93b37c10812ee360ce77fdf5d780b56f6341b946537505f9f67e445);
+        assertEq(
+            keccak256(abi.encodePacked(secret0)),
+            0xc5e67ffdd63e0e0ba0977564cf874f137c18fb138ea3153835c39a1c375d5541
+        );
+
+        bytes32 secret1 =
+            keccak256(abi.encodePacked(accountSecret, "zxstim-rpc/pay/v1", uint256(1)));
+        assertEq(secret1, 0x6d854620608c0a2a508bf60adfdb9e3825e166998fd676930491cc5bb9f30773);
+        assertEq(
+            keccak256(abi.encodePacked(secret1)),
+            0xc0956daae27e9aeed384c87421c18907c44371612ba8172b68ae707a96039115
+        );
+    }
+
+    // --- helpers -----------------------------------------------------------
+
+    function _mintAndApprove(address token, uint256 amount) internal {
+        if (token == address(usdc)) {
+            usdc.mint(payer, amount);
+            vm.prank(payer);
+            usdc.approve(address(rpcPay), amount);
+        } else {
+            usdt.mint(payer, amount);
+            // USDT-style approve: the previous allowance was fully spent (0), so this passes.
+            vm.prank(payer);
+            usdt.approve(address(rpcPay), amount);
+        }
+    }
+
+    function _balanceOf(address token, address who) internal view returns (uint256) {
+        return token == address(usdc) ? usdc.balanceOf(who) : usdt.balanceOf(who);
+    }
+}
+
+/// The mock must reproduce the USDT quirks the contract is meant to survive.
+contract MockUSDTTest is Test {
+    function test_mockUsdt_quirks() public {
+        MockUSDT usdt = new MockUSDT();
+        address owner = makeAddr("owner");
+        address spender = makeAddr("spender");
+        usdt.mint(owner, 10e6);
+
+        vm.startPrank(owner);
+        usdt.approve(spender, 5e6);
+        vm.expectRevert("MockUSDT: reset to 0 first");
+        usdt.approve(spender, 6e6);
+        usdt.approve(spender, 0);
+        usdt.approve(spender, 6e6);
+        vm.stopPrank();
+
+        // transfer returns no data at all.
+        vm.prank(owner);
+        (bool ok, bytes memory ret) =
+            address(usdt).call(abi.encodeWithSignature("transfer(address,uint256)", spender, 1e6));
+        assertTrue(ok);
+        assertEq(ret.length, 0);
+    }
+}
