@@ -101,16 +101,22 @@ Pinned: solc 0.8.39, EVM `cancun`, OpenZeppelin Contracts v5.7.0, forge-std v1.1
 
 ## Deploy
 
-```sh
-# testnets: optional mock USDT first
-forge script script/DeployMockUSDT.s.sol --rpc-url <testnet-rpc> --broadcast --account <keystore>
+Copy `.env.example` to `.env` and fill in `ACCOUNT`, `SENDER`, `ETHERSCAN_API_KEY` and
+`TREASURY`. Then, per testnet (`sepolia`, `basesep`, `arbsep`):
 
-TREASURY=<safe-address> [TOKEN_B=<mock-usdt>] \
-  forge script script/Deploy.s.sol --rpc-url <rpc> --broadcast --verify --account <keystore>
+```sh
+make deploy-mockusdt-sepolia   # optional second token; put its address in SEPOLIA_TOKEN_B
+make deploy-sepolia            # RpcPay with Circle's testnet USDC (+ SEPOLIA_TOKEN_B)
+make verify-sepolia            # once the deploy is confirmed (verify-mockusdt-sepolia for MockUSDT)
 ```
 
-Use a keystore account (`cast wallet import`), not a raw private key on the command line. Then
-give the deployed address and its deployment block to the RPC server's configuration.
+Deploys don't verify: Etherscan often fails to verify a contract it hasn't indexed yet. The
+`verify-*` targets read the address and constructor arguments from the chain's latest broadcast
+log, so they need no wallet and can be rerun.
+
+`ACCOUNT` is a cast keystore (`cast wallet import`), so the key is never on the command line;
+forge asks for its password. Testnet RPCs default to `https://rpc.zxstim.com/rpc/<chain>`.
+Then give the deployed address and its deployment block to the RPC server's configuration.
 
 ## License
 
