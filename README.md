@@ -3,19 +3,23 @@
 The payment contract for [zxstim-rpc](https://github.com/zxstimlabs/eth-rpc): customers buy
 prepaid RPC credits by paying a fixed tier in ETH, USDC or USDT on Ethereum, Base or Arbitrum.
 
-`RpcPay` is deliberately tiny: it checks the tier, forwards the money straight to the treasury,
-and emits one event. It has **no owner, no upgrades and no stored state**. The RPC server reads
-the `Paid` events and does all the accounting off-chain.
+`RpcPay` is deliberately tiny: it checks the tier, records the payment under its memo, forwards
+the money straight to the treasury, and emits one event. It has **no owner and no upgrades**, and
+its only state is one storage slot per payment. The RPC server reads that record with `eth_call`
+and does all the accounting off-chain.
 
 ## How a payment works
 
 1. The customer's wallet derives a one-time memo from its account secret (below).
 2. It calls `pay(memo)` with an ETH tier, or `payToken(memo, token, amount)` with a stablecoin
    tier (after approving the contract; a 7702 wallet can batch approve + pay in one transaction).
-3. The contract forwards the funds to `TREASURY` and emits
-   `Paid(bytes32 indexed memo, address indexed token, uint256 amount)` (`token` = `address(0)` for ETH).
+3. The contract records the payment as `payments[memo] = (token, amount)` (`token` =
+   `address(0)` for ETH), forwards the funds to `TREASURY` and emits
+   `Paid(bytes32 indexed memo, address indexed token, uint256 amount)`. A memo can be paid only
+   once, in any token: paying it again reverts with `MemoUsed(memo)`.
 4. Once the payment is confirmed, the wallet claims it from the RPC server by revealing the
-   memo's secret. The server credits the account and forgets which payment it came from.
+   memo's secret (see [Claiming](#claiming)). The server credits the account and forgets which
+   payment it came from.
 
 ### Memo model
 
@@ -28,7 +32,8 @@ memo_n         = keccak256(abi.encodePacked(secret_n))        ← the only value
 
 - A fresh `n` per payment, so payments from one account look unrelated on-chain.
 - Claiming needs `secret_n`; copying a memo from the chain is useless.
-- Everything is recoverable from the seed: re-derive memos, find their `Paid` events, claim.
+- Everything is recoverable from the seed: re-derive the memos and claim them. No transaction
+  hash is needed.
 - Ethereum's Keccak-256 (Solidity `keccak256`, viem `keccak256`), **not** NIST SHA3-256.
 
 Test vectors (`test_memoVectors`), with `account_secret = 0x11…11` (32 bytes of `0x11`):
@@ -40,6 +45,23 @@ Test vectors (`test_memoVectors`), with `account_secret = 0x11…11` (32 bytes o
 | `memo_0` | `0xc5e67ffdd63e0e0ba0977564cf874f137c18fb138ea3153835c39a1c375d5541` |
 | `secret_1` | `0x6d854620608c0a2a508bf60adfdb9e3825e166998fd676930491cc5bb9f30773` |
 | `memo_1` | `0xc0956daae27e9aeed384c87421c18907c44371612ba8172b68ae707a96039115` |
+
+### Claiming
+
+1. The wallet reveals `secret_n` to the RPC server.
+2. The server computes `memo = keccak256(secret_n)` and, on each chain, calls
+   `payments(bytes32 memo) returns (address token, uint96 amount)` at the `safe` block tag.
+   `amount == 0` means unpaid. `token` is `address(0)` for ETH.
+3. The server credits the account once per memo.
+
+The claim takes one `eth_call` per chain, with no `eth_getLogs` and no transaction hash. The
+`Paid` event is still emitted for explorers and for anyone who prefers logs.
+
+**Front-running.** On Ethereum, someone watching the public mempool can copy a pending memo and
+pay it first with the smallest tier ($2, or 0.001 ETH). The customer's transaction then reverts
+with `MemoUsed`: they keep their funds and lose only gas. The copier's payment is recorded under
+the customer's memo, so the customer can claim it. The wallet retries with the next memo.
+Base and Arbitrum have no public mempool.
 
 ## Tiers
 

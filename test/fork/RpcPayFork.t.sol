@@ -42,6 +42,9 @@ contract RpcPayForkTest is Test {
         vm.prank(payer);
         rpcPay.pay{value: 0.05 ether}(keccak256("fork-eth"));
         assertEq(treasury.balance, 0.05 ether);
+        (address token, uint96 amount) = rpcPay.payments(keccak256("fork-eth"));
+        assertEq(token, address(0));
+        assertEq(amount, 0.05 ether);
     }
 
     function _pay(address token, uint256 amount) internal {
@@ -50,9 +53,13 @@ contract RpcPayForkTest is Test {
         vm.startPrank(payer);
         // forceApprove copes with USDT's missing return value and its approve quirk.
         IERC20(token).forceApprove(address(rpcPay), amount);
-        rpcPay.payToken(keccak256(abi.encode("fork", token)), token, amount);
+        bytes32 memo = keccak256(abi.encode("fork", token));
+        rpcPay.payToken(memo, token, amount);
         vm.stopPrank();
         assertEq(IERC20(token).balanceOf(treasury), amount);
         assertEq(IERC20(token).balanceOf(address(rpcPay)), 0);
+        (address recordedToken, uint96 recordedAmount) = rpcPay.payments(memo);
+        assertEq(recordedToken, token);
+        assertEq(recordedAmount, amount);
     }
 }

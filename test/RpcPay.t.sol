@@ -81,7 +81,17 @@ contract RpcPayTest is Test {
             assertEq(treasury.balance, total);
             assertEq(address(rpcPay).balance, 0);
             assertEq(payer.balance, 0);
+            _assertPayment(memo, address(0), amount);
         }
+    }
+
+    function testFuzz_pay_recordsPayment(bytes32 memo, uint256 seed) public {
+        vm.assume(memo != bytes32(0));
+        (, uint256 amount) = _pick(0, seed);
+        _fund(address(0), amount);
+        _pay(memo, address(0), amount);
+        _assertPayment(memo, address(0), amount);
+        assertEq(treasury.balance, amount);
     }
 
     function testFuzz_pay_rejectsNonTier(uint256 amount) public {
@@ -106,6 +116,8 @@ contract RpcPayTest is Test {
         vm.expectRevert(RpcPay.ForwardFailed.selector);
         picky.pay{value: 0.001 ether}(MEMO);
         assertEq(payer.balance, 0.001 ether);
+        (, uint96 recorded) = picky.payments(MEMO);
+        assertEq(recorded, 0, "a failed payment left a record");
     }
 
     function test_plainEthSend_reverts() public {
@@ -146,7 +158,17 @@ contract RpcPayTest is Test {
             assertEq(_balanceOf(token, treasury), total);
             assertEq(_balanceOf(token, address(rpcPay)), 0);
             assertEq(_balanceOf(token, payer), 0);
+            _assertPayment(memo, token, amount);
         }
+    }
+
+    function testFuzz_payToken_recordsPayment(bytes32 memo, uint256 seed, bool tokenB) public {
+        vm.assume(memo != bytes32(0));
+        (address token, uint256 amount) = _pick(tokenB ? 2 : 1, seed);
+        _fund(token, amount);
+        _pay(memo, token, amount);
+        _assertPayment(memo, token, amount);
+        assertEq(_balanceOf(token, treasury), amount);
     }
 
     function testFuzz_payToken_rejectsNonTier(uint256 amount) public {
@@ -185,6 +207,68 @@ contract RpcPayTest is Test {
         vm.stopPrank();
         assertEq(usdc.balanceOf(treasury), 0);
         assertEq(usdt.balanceOf(treasury), 0);
+    }
+
+    // --- payments record --------------------------------------------------
+
+    function test_payments_unpaidIsZero() public view {
+        _assertPayment(MEMO, address(0), 0);
+    }
+
+    /// The server calls exactly `payments(bytes32)` and decodes `(address token, uint96 amount)`.
+    function test_payments_getterAbi() public {
+        _fund(address(usdt), 5e6);
+        _pay(MEMO, address(usdt), 5e6);
+
+        (bool ok, bytes memory ret) =
+            address(rpcPay).staticcall(abi.encodeWithSignature("payments(bytes32)", MEMO));
+        assertTrue(ok);
+        assertEq(ret.length, 64);
+        (address token, uint96 amount) = abi.decode(ret, (address, uint96));
+        assertEq(token, address(usdt));
+        assertEq(amount, 5e6);
+    }
+
+    /// A memo is paid once, whatever token either payment uses (ETH, TOKEN_A, TOKEN_B).
+    function test_memoUsed_everyTokenPair() public {
+        for (uint256 first; first < 3; first++) {
+            for (uint256 second; second < 3; second++) {
+                bytes32 memo = keccak256(abi.encode("reuse", first, second));
+                (address token1, uint256 amount1) = _pick(first, 0);
+                _fund(token1, amount1);
+                _pay(memo, token1, amount1);
+
+                (address token2, uint256 amount2) = _pick(second, 1);
+                _fund(token2, amount2);
+                vm.expectRevert(abi.encodeWithSelector(RpcPay.MemoUsed.selector, memo));
+                _pay(memo, token2, amount2);
+
+                _assertPayment(memo, token1, amount1);
+                assertEq(_balanceOf(token2, payer), amount2, "rejected payment moved funds");
+                _drain(token2);
+            }
+        }
+    }
+
+    function testFuzz_memoUsed_anyToken(
+        bytes32 memo,
+        uint256 kind1,
+        uint256 seed1,
+        uint256 kind2,
+        uint256 seed2
+    ) public {
+        vm.assume(memo != bytes32(0));
+        (address token1, uint256 amount1) = _pick(kind1, seed1);
+        _fund(token1, amount1);
+        _pay(memo, token1, amount1);
+
+        (address token2, uint256 amount2) = _pick(kind2, seed2);
+        _fund(token2, amount2);
+        vm.expectRevert(abi.encodeWithSelector(RpcPay.MemoUsed.selector, memo));
+        _pay(memo, token2, amount2);
+
+        _assertPayment(memo, token1, amount1);
+        assertEq(_balanceOf(token2, payer), amount2, "rejected payment moved funds");
     }
 
     // --- sweep -------------------------------------------------------------
@@ -278,8 +362,53 @@ contract RpcPayTest is Test {
         }
     }
 
+    /// ETH balance for `address(0)`, else the USDC or USDT balance.
     function _balanceOf(address token, address who) internal view returns (uint256) {
+        if (token == address(0)) return who.balance;
         return token == address(usdc) ? usdc.balanceOf(who) : usdt.balanceOf(who);
+    }
+
+    /// Kind 0 is ETH, 1 is TOKEN_A (USDC), 2 is TOKEN_B (USDT-like); `seed` picks the tier.
+    function _pick(uint256 kind, uint256 seed) internal view returns (address, uint256) {
+        kind %= 3;
+        if (kind == 0) return (address(0), ethTiers[seed % ethTiers.length]);
+        return (kind == 1 ? address(usdc) : address(usdt), stableTiers[seed % stableTiers.length]);
+    }
+
+    function _fund(address token, uint256 amount) internal {
+        if (token == address(0)) vm.deal(payer, amount);
+        else _mintAndApprove(token, amount);
+    }
+
+    function _pay(bytes32 memo, address token, uint256 amount) internal {
+        vm.prank(payer);
+        if (token == address(0)) rpcPay.pay{value: amount}(memo);
+        else rpcPay.payToken(memo, token, amount);
+    }
+
+    /// Empties the payer after a rejected payment: no balance left over, and an allowance of 0
+    /// so the next USDT-style approve passes.
+    function _drain(address token) internal {
+        if (token == address(0)) {
+            vm.deal(payer, 0);
+            return;
+        }
+        address sink = makeAddr("sink");
+        vm.startPrank(payer);
+        if (token == address(usdc)) {
+            assertTrue(usdc.transfer(sink, usdc.balanceOf(payer)));
+            usdc.approve(address(rpcPay), 0);
+        } else {
+            usdt.transfer(sink, usdt.balanceOf(payer));
+            usdt.approve(address(rpcPay), 0);
+        }
+        vm.stopPrank();
+    }
+
+    function _assertPayment(bytes32 memo, address token, uint256 amount) internal view {
+        (address recordedToken, uint96 recordedAmount) = rpcPay.payments(memo);
+        assertEq(recordedToken, token, "recorded token");
+        assertEq(recordedAmount, amount, "recorded amount");
     }
 }
 
