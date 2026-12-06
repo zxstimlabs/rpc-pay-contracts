@@ -13,8 +13,8 @@ and does all the accounting off-chain.
 1. The customer's wallet derives a one-time memo from its account secret (below).
 2. It calls `pay(memo)` with an ETH tier, or `payToken(memo, token, amount)` with a stablecoin
    tier (after approving the contract; a 7702 wallet can batch approve + pay in one transaction).
-3. The contract records the payment as `payments[memo] = (token, amount)` (`token` =
-   `address(0)` for ETH), forwards the funds to `TREASURY` and emits
+3. The contract records the payment as `payments[memo] = (token, amount, paidAt)` (`token` =
+   `address(0)` for ETH, `paidAt` = block timestamp), forwards the funds to `TREASURY` and emits
    `Paid(bytes32 indexed memo, address indexed token, uint256 amount)`. A memo can be paid only
    once, in any token: paying it again reverts with `MemoUsed(memo)`.
 4. Once the payment is confirmed, the wallet claims it from the RPC server by revealing the
@@ -22,6 +22,11 @@ and does all the accounting off-chain.
    payment it came from.
 
 ### Memo model
+
+> The memo derivation and the claim flow below are being replaced by a design with no claim
+> call, in which the server derives an account's memos itself and finds its payments with
+> `paymentsBatch`. The contract doesn't depend on the derivation. This section will change once
+> that design is final.
 
 ```
 account_secret = 32 bytes (in the zxstim wallet: derived from the seed with BIP-85)
@@ -50,12 +55,14 @@ Test vectors (`test_memoVectors`), with `account_secret = 0x11…11` (32 bytes o
 
 1. The wallet reveals `secret_n` to the RPC server.
 2. The server computes `memo = keccak256(secret_n)` and, on each chain, calls
-   `payments(bytes32 memo) returns (address token, uint96 amount)` at the `safe` block tag.
-   `amount == 0` means unpaid. `token` is `address(0)` for ETH.
+   `payments(bytes32 memo) returns (address token, uint64 amount, uint32 paidAt)` at the `safe`
+   block tag. `amount == 0` means unpaid. `token` is `address(0)` for ETH.
 3. The server credits the account once per memo.
 
-The claim takes one `eth_call` per chain, with no `eth_getLogs` and no transaction hash. The
-`Paid` event is still emitted for explorers and for anyone who prefers logs.
+The claim takes one `eth_call` per chain, with no `eth_getLogs` and no transaction hash.
+`paymentsBatch(bytes32[] memos) returns (Payment[])` reads many memos in one call, in the same
+order, with unpaid ones all zero. A wallet can use it to find its next unused memo. The `Paid`
+event is still emitted for explorers and for anyone who prefers logs.
 
 **Front-running.** On Ethereum, someone watching the public mempool can copy a pending memo and
 pay it first with the smallest tier ($2, or 0.001 ETH). The customer's transaction then reverts
@@ -72,7 +79,8 @@ Only these exact amounts are accepted, so payment amounts don't single anyone ou
 | Stablecoins (6 decimals) | $2, $5, $10, $50, $100 |
 | ETH | 0.001, 0.002, 0.005, 0.01, 0.02, 0.05 ETH |
 
-The server converts ETH payments to credits at the Chainlink ETH/USD price of the payment's block.
+The server converts ETH payments to credits at the Chainlink ETH/USD price at the payment's
+`paidAt` (its block timestamp).
 Changing the tiers means deploying a new contract.
 
 ## Treasury

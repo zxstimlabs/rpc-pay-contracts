@@ -42,9 +42,10 @@ contract RpcPayForkTest is Test {
         vm.prank(payer);
         rpcPay.pay{value: 0.05 ether}(keccak256("fork-eth"));
         assertEq(treasury.balance, 0.05 ether);
-        (address token, uint96 amount) = rpcPay.payments(keccak256("fork-eth"));
+        (address token, uint64 amount, uint32 paidAt) = rpcPay.payments(keccak256("fork-eth"));
         assertEq(token, address(0));
         assertEq(amount, 0.05 ether);
+        assertEq(paidAt, block.timestamp);
     }
 
     function _pay(address token, uint256 amount) internal {
@@ -58,8 +59,9 @@ contract RpcPayForkTest is Test {
         vm.stopPrank();
         assertEq(IERC20(token).balanceOf(treasury), amount);
         assertEq(IERC20(token).balanceOf(address(rpcPay)), 0);
-        (address recordedToken, uint96 recordedAmount) = rpcPay.payments(memo);
+        (address recordedToken, uint64 recordedAmount, uint32 paidAt) = rpcPay.payments(memo);
         assertEq(recordedToken, token);
         assertEq(recordedAmount, amount);
+        assertEq(paidAt, block.timestamp);
     }
 }

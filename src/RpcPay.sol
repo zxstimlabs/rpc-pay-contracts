@@ -4,21 +4,17 @@ pragma solidity 0.8.39;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// @title RpcPay
 /// @notice Prepaid credits for zxstim-rpc. A customer pays one fixed tier in ETH or in a
 ///         6-decimal stablecoin, tagged with a one-time `memo`. The funds go straight to
 ///         `TREASURY`, and the payment is stored under its memo in `payments`. The RPC server
-///         reads `payments(memo)` and credits whichever account proves it knows the memo's
-///         preimage. A memo can be paid only once.
-/// @dev Memo model. The customer's wallet computes, for its n-th payment:
-///
-///          secret_n = keccak256(abi.encodePacked(account_secret, "zxstim-rpc/pay/v1", uint256(n)))
-///          memo_n   = keccak256(abi.encodePacked(secret_n))
-///
-///      Only `memo_n` is ever on-chain. The wallet claims the credits off-chain by revealing
-///      `secret_n` to the server. This contract never sees a secret, and two payments from
-///      the same account look unrelated.
+///         reads `payments` / `paymentsBatch` with `eth_call` to credit the account the memo
+///         belongs to. A memo can be paid only once.
+/// @dev The wallet derives a fresh memo for each payment (see the README), so payments from one
+///      account look unrelated on-chain. This contract only requires a memo to be nonzero and
+///      unused, and never sees how it was derived.
 ///
 ///      No owner and no upgrades. The only state is the record of each payment. The treasury,
 ///      the accepted tokens and the tiers are fixed at deployment. To change any of them,
@@ -27,12 +23,14 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 contract RpcPay {
     using SafeERC20 for IERC20;
 
-    /// @notice A recorded payment, in one storage slot. `token` is `address(0)` for ETH, and
-    ///         `amount` is in the token's base units. Every tier is nonzero, so `amount == 0`
+    /// @notice A recorded payment, in one storage slot. `token` is `address(0)` for ETH;
+    ///         `amount` is in the token's base units; `paidAt` is the block timestamp, so the
+    ///         server can price ETH at payment time. Every tier is nonzero, so `amount == 0`
     ///         means the memo is unpaid.
     struct Payment {
         address token;
-        uint96 amount;
+        uint64 amount;
+        uint32 paidAt;
     }
 
     /// @notice Receives every payment. Fixed at deployment.
@@ -42,7 +40,7 @@ contract RpcPay {
     /// @notice Second accepted stablecoin (6 decimals), or `address(0)` if unused.
     address public immutable TOKEN_B;
 
-    /// @notice Every payment, by memo. The RPC server reads `payments(memo)` with `eth_call`.
+    /// @notice Every payment, by memo: `payments(memo)` returns `(token, amount, paidAt)`.
     mapping(bytes32 memo => Payment) public payments;
 
     /// @notice One per payment. `token` is `address(0)` for ETH; `amount` is in its base units.
@@ -103,6 +101,16 @@ contract RpcPay {
         }
     }
 
+    /// @notice The records of several memos in one call, in the same order; unpaid ones are all
+    ///         zero. For the server's credit checks and for a wallet finding its next unused memo.
+    function paymentsBatch(bytes32[] calldata memos) external view returns (Payment[] memory) {
+        Payment[] memory batch = new Payment[](memos.length);
+        for (uint256 i; i < memos.length; ++i) {
+            batch[i] = payments[memos[i]];
+        }
+        return batch;
+    }
+
     function isAccepted(address token) public view returns (bool) {
         return token != address(0) && (token == TOKEN_A || token == TOKEN_B);
     }
@@ -120,11 +128,15 @@ contract RpcPay {
 
     /// @dev Called after the tier check and before any external call. A memo is paid at most
     ///      once, in any token.
+    ///      The casts revert rather than truncate. Every tier fits in a uint64 (the largest, 0.05
+    ///      ether, is about 5e16 of about 1.8e19), and a uint32 timestamp lasts until 2106.
     function _record(bytes32 memo, address token, uint256 amount) private {
         if (payments[memo].amount != 0) revert MemoUsed(memo);
-        // Safe: every tier is far below 2^96 (the largest, 0.05 ether, is about 5.6e16).
-        // forge-lint: disable-next-line(unsafe-typecast)
-        payments[memo] = Payment({token: token, amount: uint96(amount)});
+        payments[memo] = Payment({
+            token: token,
+            amount: SafeCast.toUint64(amount),
+            paidAt: SafeCast.toUint32(block.timestamp)
+        });
     }
 
     function _requireSixDecimals(address token) private view {

@@ -2,6 +2,7 @@
 pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {RpcPay} from "../src/RpcPay.sol";
 import {MockUSDT} from "./mocks/MockUSDT.sol";
 import {Mock18Decimals, MockUSDC, RejectingTreasury} from "./mocks/Mocks.sol";
@@ -116,7 +117,7 @@ contract RpcPayTest is Test {
         vm.expectRevert(RpcPay.ForwardFailed.selector);
         picky.pay{value: 0.001 ether}(MEMO);
         assertEq(payer.balance, 0.001 ether);
-        (, uint96 recorded) = picky.payments(MEMO);
+        (, uint64 recorded,) = picky.payments(MEMO);
         assertEq(recorded, 0, "a failed payment left a record");
     }
 
@@ -215,18 +216,130 @@ contract RpcPayTest is Test {
         _assertPayment(MEMO, address(0), 0);
     }
 
-    /// The server calls exactly `payments(bytes32)` and decodes `(address token, uint96 amount)`.
+    /// The server calls exactly `payments(bytes32)` and decodes
+    /// `(address token, uint64 amount, uint32 paidAt)`.
     function test_payments_getterAbi() public {
+        vm.warp(1_800_000_000);
         _fund(address(usdt), 5e6);
         _pay(MEMO, address(usdt), 5e6);
 
         (bool ok, bytes memory ret) =
             address(rpcPay).staticcall(abi.encodeWithSignature("payments(bytes32)", MEMO));
         assertTrue(ok);
-        assertEq(ret.length, 64);
-        (address token, uint96 amount) = abi.decode(ret, (address, uint96));
+        assertEq(ret.length, 96);
+        (address token, uint64 amount, uint32 paidAt) = abi.decode(ret, (address, uint64, uint32));
         assertEq(token, address(usdt));
         assertEq(amount, 5e6);
+        assertEq(paidAt, 1_800_000_000);
+    }
+
+    /// `paidAt` is the timestamp of the paying block and doesn't change afterwards.
+    function test_payments_recordsPaidAt() public {
+        bytes32 early = keccak256("early");
+        bytes32 late = keccak256("late");
+
+        vm.warp(1_800_000_000);
+        _fund(address(0), 0.001 ether);
+        _pay(early, address(0), 0.001 ether);
+
+        vm.warp(1_800_086_400);
+        _fund(address(usdc), 2e6);
+        _pay(late, address(usdc), 2e6);
+
+        (,, uint32 earlyAt) = rpcPay.payments(early);
+        (,, uint32 lateAt) = rpcPay.payments(late);
+        assertEq(earlyAt, 1_800_000_000);
+        assertEq(lateAt, 1_800_086_400);
+    }
+
+    function testFuzz_payments_paidAt(uint32 timestamp, uint256 kind, uint256 seed) public {
+        vm.warp(timestamp);
+        (address token, uint256 amount) = _pick(kind, seed);
+        _fund(token, amount);
+        _pay(MEMO, token, amount);
+        (address recordedToken, uint64 recordedAmount, uint32 paidAt) = rpcPay.payments(MEMO);
+        assertEq(recordedToken, token);
+        assertEq(recordedAmount, amount);
+        assertEq(paidAt, timestamp);
+    }
+
+    /// The record's casts revert instead of truncating: past 2106 a uint32 timestamp overflows.
+    function test_payments_revertsAfterUint32Timestamps() public {
+        uint256 tooLate = uint256(type(uint32).max) + 1;
+        vm.warp(tooLate);
+        _fund(address(0), 0.001 ether);
+        vm.expectRevert(
+            abi.encodeWithSelector(SafeCast.SafeCastOverflowedUintDowncast.selector, 32, tooLate)
+        );
+        _pay(MEMO, address(0), 0.001 ether);
+    }
+
+    /// Every tier fits in the record's uint64 amount, so SafeCast never rejects a valid payment.
+    function test_tiers_fitUint64() public view {
+        for (uint256 i; i < ethTiers.length; i++) {
+            assertLe(ethTiers[i], type(uint64).max);
+        }
+        for (uint256 i; i < stableTiers.length; i++) {
+            assertLe(stableTiers[i], type(uint64).max);
+        }
+    }
+
+    // --- paymentsBatch -----------------------------------------------------
+
+    /// Same order as asked, unpaid memos all zero, repeats allowed; called exactly as
+    /// `paymentsBatch(bytes32[])`.
+    function test_paymentsBatch_mixed() public {
+        bytes32 ethMemo = keccak256("batch-eth");
+        bytes32 unpaid = keccak256("batch-unpaid");
+        bytes32 usdcMemo = keccak256("batch-usdc");
+
+        vm.warp(1_800_000_000);
+        _fund(address(0), 0.02 ether);
+        _pay(ethMemo, address(0), 0.02 ether);
+        vm.warp(1_800_000_600);
+        _fund(address(usdc), 50e6);
+        _pay(usdcMemo, address(usdc), 50e6);
+
+        bytes32[] memory memos = new bytes32[](4);
+        memos[0] = ethMemo;
+        memos[1] = unpaid;
+        memos[2] = usdcMemo;
+        memos[3] = ethMemo;
+
+        (bool ok, bytes memory ret) =
+            address(rpcPay).staticcall(abi.encodeWithSignature("paymentsBatch(bytes32[])", memos));
+        assertTrue(ok);
+        RpcPay.Payment[] memory batch = abi.decode(ret, (RpcPay.Payment[]));
+
+        assertEq(batch.length, 4);
+        _assertRecord(batch[0], address(0), 0.02 ether, 1_800_000_000);
+        _assertRecord(batch[1], address(0), 0, 0);
+        _assertRecord(batch[2], address(usdc), 50e6, 1_800_000_600);
+        _assertRecord(batch[3], address(0), 0.02 ether, 1_800_000_000);
+    }
+
+    function test_paymentsBatch_empty() public view {
+        assertEq(rpcPay.paymentsBatch(new bytes32[](0)).length, 0);
+    }
+
+    function testFuzz_paymentsBatch_matchesPayments(bytes32[] calldata memos, uint256 paidMask)
+        public
+    {
+        vm.assume(memos.length <= 32);
+        for (uint256 i; i < memos.length; i++) {
+            if (memos[i] == bytes32(0) || (paidMask >> i) & 1 == 0) continue;
+            (, uint64 already,) = rpcPay.payments(memos[i]);
+            if (already != 0) continue; // a repeated memo in the input
+            (address token, uint256 amount) = _pick(i, i);
+            _fund(token, amount);
+            _pay(memos[i], token, amount);
+        }
+        RpcPay.Payment[] memory batch = rpcPay.paymentsBatch(memos);
+        assertEq(batch.length, memos.length);
+        for (uint256 i; i < memos.length; i++) {
+            (address token, uint64 amount, uint32 paidAt) = rpcPay.payments(memos[i]);
+            _assertRecord(batch[i], token, amount, paidAt);
+        }
     }
 
     /// A memo is paid once, whatever token either payment uses (ETH, TOKEN_A, TOKEN_B).
@@ -405,10 +518,23 @@ contract RpcPayTest is Test {
         vm.stopPrank();
     }
 
+    /// For a payment made in the current block (or an unpaid memo, when `amount` is 0).
     function _assertPayment(bytes32 memo, address token, uint256 amount) internal view {
-        (address recordedToken, uint96 recordedAmount) = rpcPay.payments(memo);
+        (address recordedToken, uint64 recordedAmount, uint32 paidAt) = rpcPay.payments(memo);
         assertEq(recordedToken, token, "recorded token");
         assertEq(recordedAmount, amount, "recorded amount");
+        assertEq(paidAt, amount == 0 ? 0 : block.timestamp, "recorded paidAt");
+    }
+
+    function _assertRecord(
+        RpcPay.Payment memory record,
+        address token,
+        uint256 amount,
+        uint256 paidAt
+    ) internal pure {
+        assertEq(record.token, token, "batch token");
+        assertEq(record.amount, amount, "batch amount");
+        assertEq(record.paidAt, paidAt, "batch paidAt");
     }
 }
 
