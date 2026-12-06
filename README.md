@@ -187,6 +187,30 @@ make verify-ethereum
 It then prints the treasury's owners and threshold and the dry run's exact settings, including
 the address RpcPay will get. It broadcasts only after you type the chain name.
 
+### One address on every chain
+
+`script/Deploy.s.sol` deploys through [CreateX](https://github.com/pcaversaccio/createx)'s
+CREATE3 (`0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed`, with the same code on every chain we
+use), so RpcPay's address depends only on the deployer (`SENDER`) and the script's `SALT_TAG`,
+not on the treasury or tokens. With `SENDER` `0x6FaFF29226219756aa40CE648dbc65FB41DE5F72` and
+`SALT_TAG` `RpcPay.v1`, that address is **`0xA429f17A2402ceC6cBBec9253F0a636e2b09Bac2`** on
+Ethereum, Base and Arbitrum and on their testnets.
+
+- The salt is `deployer ‖ 0x00 ‖ SALT_TAG`. Because it starts with the deployer's address,
+  CreateX accepts it only from the deployer, so nobody else can take the address on any chain.
+  The `0x00` turns off CreateX's cross-chain redeploy protection, which would give each chain
+  its own address.
+- The address doesn't commit to the code, so check what's deployed there with the explorer's
+  verified source. Keep the deployer key safe: it could deploy different code at this address on
+  a chain where RpcPay isn't deployed yet.
+- Each address can be used once per chain. To deploy a new version, change `SALT_TAG`: that
+  gives a new address everywhere.
+- The script checks that CreateX lands exactly on the predicted address.
+
+The testnet contracts from before this change stay at their old addresses (see the git history
+of `broadcast/`). The testnet targets now deploy at the shared address too, and need `TREASURY`
+in `.env`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Every source file carries `SPDX-License-Identifier: MIT`.
