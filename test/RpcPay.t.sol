@@ -435,29 +435,106 @@ contract RpcPayTest is Test {
         assertFalse(rpcPay.isStableTier(0));
     }
 
-    // --- memo model test vectors (the server's tests hard-code these) ------
+    // --- memo model v2 test vectors (the server's and wallet's tests hard-code these) ---
+
+    bytes32 internal constant VECTOR_SECRET =
+        0x1111111111111111111111111111111111111111111111111111111111111111;
 
     function test_memoVectors() public pure {
-        bytes32 accountSecret = 0x1111111111111111111111111111111111111111111111111111111111111111;
+        bytes32 viewKey = _viewKey(VECTOR_SECRET);
+        assertEq(viewKey, 0x1cdf374baadd05bb90fcae2a504ad851382abcdfd94f5aaf1386c6c7471aef0a);
 
-        bytes32 accountId = keccak256(abi.encodePacked("zxstim-rpc/account/v1", accountSecret));
-        assertEq(accountId, 0x0363c4eebeccc707e44b819fa9dfe2df56f4e9ed7b656c8580c0611c22a9df5f);
-
-        bytes32 secret0 =
-            keccak256(abi.encodePacked(accountSecret, "zxstim-rpc/pay/v1", uint256(0)));
-        assertEq(secret0, 0xac650f8aa93b37c10812ee360ce77fdf5d780b56f6341b946537505f9f67e445);
+        // Testnets.
         assertEq(
-            keccak256(abi.encodePacked(secret0)),
-            0xc5e67ffdd63e0e0ba0977564cf874f137c18fb138ea3153835c39a1c375d5541
+            _memo(viewKey, 11155111, 0),
+            0x96d8ae9f552b95d88e676aca85fd396bc8b5e54ed9fb1b5c23e718ae189fcf9d
+        );
+        assertEq(
+            _memo(viewKey, 11155111, 1),
+            0xa0fa9baf5150828a23254e61828038f23215806476391ddb1dc6a0845d1224c0
+        );
+        assertEq(
+            _memo(viewKey, 84532, 0),
+            0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c
+        );
+        assertEq(
+            _memo(viewKey, 84532, 1),
+            0xd40b33bbe0a64d9a429acfe2914ec13c0337f91d0dfac51c2648dfa63c6b4980
+        );
+        assertEq(
+            _memo(viewKey, 421614, 0),
+            0xfc3aeaac76b9477a6d1d24d909a97ed6f59f6045a9985306b46a023fa7030f5f
+        );
+        assertEq(
+            _memo(viewKey, 421614, 1),
+            0x9ed79cd3567cf60112c21d861216d94df5e73004e05ae5b7ac34b6777f192837
         );
 
-        bytes32 secret1 =
-            keccak256(abi.encodePacked(accountSecret, "zxstim-rpc/pay/v1", uint256(1)));
-        assertEq(secret1, 0x6d854620608c0a2a508bf60adfdb9e3825e166998fd676930491cc5bb9f30773);
+        // Mainnets.
         assertEq(
-            keccak256(abi.encodePacked(secret1)),
-            0xc0956daae27e9aeed384c87421c18907c44371612ba8172b68ae707a96039115
+            _memo(viewKey, 1, 0), 0x5e9642ccd51a3646fc92804d8dfb206c99fbbb89987aff9adeddf84f2b6f885b
         );
+        assertEq(
+            _memo(viewKey, 8453, 0),
+            0x54a73d6891420ecadbdea4efc913a009346bdd63106434bb5f0e691c8f2fafb7
+        );
+        assertEq(
+            _memo(viewKey, 42161, 0),
+            0x903fb0a3dbac7fbebb4192145ba44151c649d808f0368055787ffa384cf3f1b5
+        );
+    }
+
+    /// The wallet's flow: derive this chain's memos, find the next unused one with
+    /// `paymentsBatch`, pay it, and the next scan moves on. The server reads the same batch.
+    function test_memoFlow_nextUnusedMemo() public {
+        vm.chainId(84532);
+        bytes32 viewKey = _viewKey(VECTOR_SECRET);
+
+        assertEq(_nextUnused(viewKey), 0);
+        bytes32 memo0 = _memo(viewKey, block.chainid, 0);
+        assertEq(memo0, 0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c);
+        _fund(address(0), 0.001 ether);
+        _pay(memo0, address(0), 0.001 ether);
+
+        assertEq(_nextUnused(viewKey), 1);
+        _fund(address(usdc), 5e6);
+        _pay(_memo(viewKey, block.chainid, 1), address(usdc), 5e6);
+
+        assertEq(_nextUnused(viewKey), 2);
+        RpcPay.Payment[] memory found = rpcPay.paymentsBatch(_memos(viewKey, 0, 20));
+        _assertRecord(found[0], address(0), 0.001 ether, block.timestamp);
+        _assertRecord(found[1], address(usdc), 5e6, block.timestamp);
+        _assertRecord(found[2], address(0), 0, 0);
+    }
+
+    function _viewKey(bytes32 accountSecret) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("zxstim-rpc/view/v1", accountSecret));
+    }
+
+    function _memo(bytes32 viewKey, uint256 chainId, uint256 n) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("zxstim-rpc/pay/v2", viewKey, chainId, n));
+    }
+
+    /// Memos `from` .. `from + count - 1` on this chain.
+    function _memos(bytes32 viewKey, uint256 from, uint256 count)
+        internal
+        view
+        returns (bytes32[] memory memos)
+    {
+        memos = new bytes32[](count);
+        for (uint256 i; i < count; i++) {
+            memos[i] = _memo(viewKey, block.chainid, from + i);
+        }
+    }
+
+    /// The first n whose memo is unpaid, scanning in batches of 20.
+    function _nextUnused(bytes32 viewKey) internal view returns (uint256) {
+        for (uint256 from;; from += 20) {
+            RpcPay.Payment[] memory batch = rpcPay.paymentsBatch(_memos(viewKey, from, 20));
+            for (uint256 i; i < batch.length; i++) {
+                if (batch[i].amount == 0) return from + i;
+            }
+        }
     }
 
     // --- helpers -----------------------------------------------------------

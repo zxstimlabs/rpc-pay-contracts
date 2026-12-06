@@ -10,65 +10,77 @@ and does all the accounting off-chain.
 
 ## How a payment works
 
-1. The customer's wallet derives a one-time memo from its account secret (below).
+1. The customer's wallet takes the next unused memo for this chain (below).
 2. It calls `pay(memo)` with an ETH tier, or `payToken(memo, token, amount)` with a stablecoin
    tier (after approving the contract; a 7702 wallet can batch approve + pay in one transaction).
 3. The contract records the payment as `payments[memo] = (token, amount, paidAt)` (`token` =
    `address(0)` for ETH, `paidAt` = block timestamp), forwards the funds to `TREASURY` and emits
    `Paid(bytes32 indexed memo, address indexed token, uint256 amount)`. A memo can be paid only
    once, in any token: paying it again reverts with `MemoUsed(memo)`.
-4. Once the payment is confirmed, the wallet claims it from the RPC server by revealing the
-   memo's secret (see [Claiming](#claiming)). The server credits the account and forgets which
-   payment it came from.
+4. That's all the wallet does: it makes no claim call. The next time the account uses the RPC
+   server, the server finds the payment and credits it (see [Crediting](#crediting)).
 
-### Memo model
-
-> The memo derivation and the claim flow below are being replaced by a design with no claim
-> call, in which the server derives an account's memos itself and finds its payments with
-> `paymentsBatch`. The contract doesn't depend on the derivation. This section will change once
-> that design is final.
+### Memo model (v2)
 
 ```
-account_secret = 32 bytes (in the zxstim wallet: derived from the seed with BIP-85)
-account_id     = keccak256(abi.encodePacked("zxstim-rpc/account/v1", account_secret))
-secret_n       = keccak256(abi.encodePacked(account_secret, "zxstim-rpc/pay/v1", uint256(n)))
-memo_n         = keccak256(abi.encodePacked(secret_n))        ← the only value on-chain
+account_secret = 32 bytes, secret (in the zxstim wallet: derived from the seed with BIP-85)
+view_key       = keccak256(abi.encodePacked("zxstim-rpc/view/v1", account_secret))
+memo           = keccak256(abi.encodePacked("zxstim-rpc/pay/v2", view_key, uint256(chainId), uint256(n)))
 ```
 
-- A fresh `n` per payment, so payments from one account look unrelated on-chain.
-- Claiming needs `secret_n`; copying a memo from the chain is useless.
-- Everything is recoverable from the seed: re-derive the memos and claim them. No transaction
-  hash is needed.
+`abi.encodePacked`: strings as raw UTF-8 bytes with no length prefix, `uint256` as 32 bytes
+big-endian. `n` counts 0, 1, 2, … separately on each chain.
+
+- Every payment uses a fresh memo, so payments from one account look unrelated on-chain.
+- The wallet pays the next unused memo. It finds it by reading `paymentsBatch` for `n` = 0, 1,
+  … in batches of 20 until one comes back unpaid. The server stops at the first batch of 20 with
+  nothing paid, so a wallet must never leave 20 unused memos in a row.
+- Everything is recoverable from the seed: re-derive `view_key` and scan. No transaction hash
+  is needed.
 - Ethereum's Keccak-256 (Solidity `keccak256`, viem `keccak256`), **not** NIST SHA3-256.
 
 Test vectors (`test_memoVectors`), with `account_secret = 0x11…11` (32 bytes of `0x11`):
 
 | value | hex |
 |---|---|
-| `account_id` | `0x0363c4eebeccc707e44b819fa9dfe2df56f4e9ed7b656c8580c0611c22a9df5f` |
-| `secret_0` | `0xac650f8aa93b37c10812ee360ce77fdf5d780b56f6341b946537505f9f67e445` |
-| `memo_0` | `0xc5e67ffdd63e0e0ba0977564cf874f137c18fb138ea3153835c39a1c375d5541` |
-| `secret_1` | `0x6d854620608c0a2a508bf60adfdb9e3825e166998fd676930491cc5bb9f30773` |
-| `memo_1` | `0xc0956daae27e9aeed384c87421c18907c44371612ba8172b68ae707a96039115` |
+| `view_key` | `0x1cdf374baadd05bb90fcae2a504ad851382abcdfd94f5aaf1386c6c7471aef0a` |
+| Sepolia (11155111), n = 0 | `0x96d8ae9f552b95d88e676aca85fd396bc8b5e54ed9fb1b5c23e718ae189fcf9d` |
+| Sepolia (11155111), n = 1 | `0xa0fa9baf5150828a23254e61828038f23215806476391ddb1dc6a0845d1224c0` |
+| Base Sepolia (84532), n = 0 | `0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c` |
+| Base Sepolia (84532), n = 1 | `0xd40b33bbe0a64d9a429acfe2914ec13c0337f91d0dfac51c2648dfa63c6b4980` |
+| Arbitrum Sepolia (421614), n = 0 | `0xfc3aeaac76b9477a6d1d24d909a97ed6f59f6045a9985306b46a023fa7030f5f` |
+| Arbitrum Sepolia (421614), n = 1 | `0x9ed79cd3567cf60112c21d861216d94df5e73004e05ae5b7ac34b6777f192837` |
+| Ethereum (1), n = 0 | `0x5e9642ccd51a3646fc92804d8dfb206c99fbbb89987aff9adeddf84f2b6f885b` |
+| Base (8453), n = 0 | `0x54a73d6891420ecadbdea4efc913a009346bdd63106434bb5f0e691c8f2fafb7` |
+| Arbitrum One (42161), n = 0 | `0x903fb0a3dbac7fbebb4192145ba44151c649d808f0368055787ffa384cf3f1b5` |
 
-### Claiming
+The Base Sepolia n = 0 memo is the develop smoke test's payment: every throwaway develop stack
+registers this account and must find exactly that payment.
 
-1. The wallet reveals `secret_n` to the RPC server.
-2. The server computes `memo = keccak256(secret_n)` and, on each chain, calls
-   `payments(bytes32 memo) returns (address token, uint64 amount, uint32 paidAt)` at the `safe`
-   block tag. `amount == 0` means unpaid. `token` is `address(0)` for ETH.
-3. The server credits the account once per memo.
+### Crediting
 
-The claim takes one `eth_call` per chain, with no `eth_getLogs` and no transaction hash.
-`paymentsBatch(bytes32[] memos) returns (Payment[])` reads many memos in one call, in the same
-order, with unpaid ones all zero. A wallet can use it to find its next unused memo. The `Paid`
-event is still emitted for explorers and for anyone who prefers logs.
+The server never stores `view_key` in readable form:
+
+- When an API key is registered, the server stores
+  `view_key XOR keccak256("zxstim-rpc/seal/v1" ‖ api_key)`, and of the API key only
+  `keccak256(api_key)`. A copy of the database can't derive any memo. The API key must be random
+  and high-entropy (at least 128 bits), because a guessable key could be found from its stored
+  hash and then used to unseal `view_key`.
+- When a request arrives with the API key, the server unseals `view_key` in memory and, on each
+  chain, calls `paymentsBatch(bytes32[] memos) returns (Payment[])` at the `safe` block tag for
+  the account's next memos. It credits new payments once per (chain, memo), then forgets
+  `view_key`.
+
+`paymentsBatch` returns the records in the same order as the memos, with unpaid ones all zero.
+`payments(bytes32 memo) returns (address token, uint64 amount, uint32 paidAt)` reads a single
+memo. `amount == 0` means unpaid. Crediting takes one `eth_call` per chain, with no
+`eth_getLogs`. The `Paid` event is still emitted for explorers and for anyone who prefers logs.
 
 **Front-running.** On Ethereum, someone watching the public mempool can copy a pending memo and
 pay it first with the smallest tier ($2, or 0.001 ETH). The customer's transaction then reverts
 with `MemoUsed`: they keep their funds and lose only gas. The copier's payment is recorded under
-the customer's memo, so the customer can claim it. The wallet retries with the next memo.
-Base and Arbitrum have no public mempool.
+the customer's memo, so it's credited to the customer's account. The wallet retries with the next
+memo. Base and Arbitrum have no public mempool.
 
 ## Tiers
 
