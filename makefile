@@ -1,9 +1,12 @@
 -include .env
 
-# Testnet RPCs default to our own keyless proxy; set them in .env to use another provider.
+# RPCs default to our own keyless proxy; set them in .env to use another provider.
 SEPOLIA_RPC_URL ?= https://rpc.zxstim.com/rpc/sepolia
 BASE_SEPOLIA_RPC_URL ?= https://rpc.zxstim.com/rpc/base-sepolia
 ARBITRUM_SEPOLIA_RPC_URL ?= https://rpc.zxstim.com/rpc/arbitrum-sepolia
+ETHEREUM_RPC_URL ?= https://rpc.zxstim.com/rpc/ethereum
+BASE_RPC_URL ?= https://rpc.zxstim.com/rpc/base
+ARBITRUM_RPC_URL ?= https://rpc.zxstim.com/rpc/arbitrum
 
 # ACCOUNT is a cast keystore (`cast wallet list`) and SENDER its address.
 # --skip-simulation takes gas limits from the node's eth_estimateGas rather than forge's local
@@ -17,7 +20,9 @@ BROADCAST = --account $(ACCOUNT) --sender $(SENDER) --broadcast --skip-simulatio
 	deploy-mockusdt-sepolia deploy-mockusdt-basesep deploy-mockusdt-arbsep \
 	deploy-sepolia deploy-basesep deploy-arbsep \
 	verify-mockusdt-sepolia verify-mockusdt-basesep verify-mockusdt-arbsep \
-	verify-sepolia verify-basesep verify-arbsep
+	verify-sepolia verify-basesep verify-arbsep \
+	deploy-ethereum deploy-base deploy-arbitrum \
+	verify-ethereum verify-base verify-arbitrum
 
 build:
 	forge build
@@ -49,7 +54,46 @@ deploy-basesep: guard-ACCOUNT guard-SENDER guard-TREASURY
 deploy-arbsep: guard-ACCOUNT guard-SENDER guard-TREASURY
 	$(if $(ARBITRUM_SEPOLIA_TOKEN_B),TOKEN_B=$(ARBITRUM_SEPOLIA_TOKEN_B)) forge script script/Deploy.s.sol:Deploy --rpc-url $(ARBITRUM_SEPOLIA_RPC_URL) $(BROADCAST)
 
-# Mainnets are left out until the token addresses are verified (see script/Deploy.s.sol).
+# Mainnets: tokens are the defaults in script/Deploy.s.sol, checked against the issuers' pages
+# (see the README); each chain has its own treasury variable, since a Safe's address can differ
+# per chain. The deploy stops unless TOKEN_A/TOKEN_B are unset (so .env can't override the
+# checked tokens) and <CHAIN>_TREASURY is a Safe on that chain: not an EOA, not an EIP-7702
+# account, and answering getThreshold(), because the treasury can never be changed. It then
+# prints the dry run's settings and broadcasts only after you type the chain name.
+# MAINNET_TREASURY covers every mainnet; set <CHAIN>_TREASURY to use another Safe on one chain.
+ETHEREUM_TREASURY ?= $(MAINNET_TREASURY)
+BASE_TREASURY ?= $(MAINNET_TREASURY)
+ARBITRUM_TREASURY ?= $(MAINNET_TREASURY)
+
+# $(call mainnet_deploy,<ETHEREUM|BASE|ARBITRUM>,<chain name to type>)
+define mainnet_deploy
+	@set -e; \
+	$(if $(TOKEN_A)$(TOKEN_B),echo "TOKEN_A or TOKEN_B is set: remove it from .env so mainnet uses the checked defaults"; exit 1;) \
+	rpc='$($(1)_RPC_URL)'; treasury='$($(1)_TREASURY)'; \
+	case "$$(cast code $$treasury --rpc-url $$rpc)" in \
+		0x) echo "$(1)_TREASURY $$treasury has no code on $(2): it must be a Safe"; exit 1;; \
+		0xef0100*) echo "$(1)_TREASURY $$treasury is an EIP-7702 account on $(2): it must be a Safe"; exit 1;; \
+	esac; \
+	threshold=$$(cast call $$treasury 'getThreshold()(uint256)' --rpc-url $$rpc 2>/dev/null) \
+		|| { echo "$(1)_TREASURY $$treasury is not a Safe on $(2) (no getThreshold)"; exit 1; }; \
+	owners=$$(cast call $$treasury 'getOwners()(address[])' --rpc-url $$rpc | tr -cd ',' | wc -c); \
+	echo "Treasury $$treasury is a Safe on $(2): $$threshold of $$((owners + 1)) owners must sign."; \
+	dry=$$(TREASURY=$$treasury forge script script/Deploy.s.sol:Deploy --rpc-url $$rpc \
+		--sender $(SENDER) --skip-simulation 2>&1) || { echo "$$dry"; exit 1; }; \
+	echo "$$dry" | grep -E '^  (chain id|RpcPay|treasury|token [AB])'; \
+	printf 'Deploy RpcPay on %s with these settings? They can never be changed. Type "%s" to go on: ' $(2) $(2); \
+	read answer; [ "$$answer" = "$(2)" ] || { echo "Aborted: nothing was sent."; exit 1; }; \
+	TREASURY=$$treasury forge script script/Deploy.s.sol:Deploy --rpc-url $$rpc $(BROADCAST)
+endef
+
+deploy-ethereum: guard-ACCOUNT guard-SENDER guard-ETHEREUM_TREASURY
+	$(call mainnet_deploy,ETHEREUM,ethereum)
+
+deploy-base: guard-ACCOUNT guard-SENDER guard-BASE_TREASURY
+	$(call mainnet_deploy,BASE,base)
+
+deploy-arbitrum: guard-ACCOUNT guard-SENDER guard-ARBITRUM_TREASURY
+	$(call mainnet_deploy,ARBITRUM,arbitrum)
 
 # Verification, after a deploy: takes the contract address and constructor arguments from the
 # chain's latest broadcast log, so it needs no wallet. ETHERSCAN_API_KEY is read by forge from
@@ -90,6 +134,15 @@ verify-basesep: guard-ETHERSCAN_API_KEY
 
 verify-arbsep: guard-ETHERSCAN_API_KEY
 	$(call verify,RPCPAY,421614,arbitrum-sepolia)
+
+verify-ethereum: guard-ETHERSCAN_API_KEY
+	$(call verify,RPCPAY,1,mainnet)
+
+verify-base: guard-ETHERSCAN_API_KEY
+	$(call verify,RPCPAY,8453,base)
+
+verify-arbitrum: guard-ETHERSCAN_API_KEY
+	$(call verify,RPCPAY,42161,arbitrum)
 
 # Checked by make itself, so the value never reaches a shell.
 guard-%:

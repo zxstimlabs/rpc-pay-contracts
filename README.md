@@ -107,19 +107,27 @@ with a plain `transfer()` instead of `payToken`. Plain ETH sends revert (no `rec
 
 ## Accepted tokens per chain
 
-Defaults in `script/Deploy.s.sol`; override with `TOKEN_A` / `TOKEN_B`.
+Defaults in `script/Deploy.s.sol`; on testnets, override with `TOKEN_A` / `TOKEN_B`.
 
 | Chain | Chain ID | Tokens |
 |---|---|---|
 | Ethereum | 1 | USDC `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`, USDT `0xdAC17F958D2ee523a2206206994597C13D831ec7` |
 | Base | 8453 | USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` |
-| Arbitrum One | 42161 | USDT `0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9` (optional USDC `0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) |
+| Arbitrum One | 42161 | USDC `0xaf88d065e77c8cC2239327C5EDb3A432268e5831`, USD₮0 `0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9` |
 | Sepolia | 11155111 | Circle USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238` (+ MockUSDT) |
 | Base Sepolia | 84532 | Circle USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (+ MockUSDT) |
 | Arbitrum Sepolia | 421614 | Circle USDC `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` (+ MockUSDT) |
 
-> **Verify every address against the issuer's official page (Circle, Tether) before deploying.**
-> A wrong token address can't be fixed after deployment.
+> **Verify every address against the issuer's official page before deploying.** A wrong token
+> address can't be fixed after deployment.
+
+Checked on 2026-12-06 against each issuer's page, and on-chain (name, symbol, 6 decimals):
+
+- USDC, all chains: [Circle](https://developers.circle.com/stablecoins/usdc-contract-addresses).
+- USDT on Ethereum: [Tether](https://tether.to/en/supported-protocols).
+- USD₮0 on Arbitrum: the "Token" entry in [USDT0's deployments](https://docs.usdt0.to/technical-documentation/deployments).
+  Tether lists no USDT on Arbitrum. USD₮0 is USDT locked 1:1 on Ethereum and bridged by the
+  USDT0 network (Everdawn Labs), not Tether, so it adds that operator's trust on top of Tether's.
 
 Tether publishes no testnet token. `test/mocks/MockUSDT.sol` reproduces Ethereum USDT's quirks
 (no return values, `approve` reverts when changing a non-zero allowance); deploy it on testnets
@@ -157,8 +165,27 @@ Deploys don't verify: Etherscan often fails to verify a contract it hasn't index
 log, so they need no wallet and can be rerun.
 
 `ACCOUNT` is a cast keystore (`cast wallet import`), so the key is never on the command line;
-forge asks for its password. Testnet RPCs default to `https://rpc.zxstim.com/rpc/<chain>`.
+forge asks for its password. RPCs default to `https://rpc.zxstim.com/rpc/<chain>`.
 Then give the deployed address and its deployment block to the RPC server's configuration.
+
+### Mainnets
+
+Set `MAINNET_TREASURY` to a Safe that exists at that address on every chain, or override one
+chain with `<CHAIN>_TREASURY`. Then, per chain (`ethereum`, `base`, `arbitrum`):
+
+```sh
+make deploy-ethereum
+make verify-ethereum
+```
+
+`deploy-<chain>` stops unless:
+
+- the treasury is a Safe on that chain: it has code, isn't an EIP-7702 account, and answers
+  `getThreshold()`
+- `TOKEN_A` / `TOKEN_B` are unset, so the tokens are the checked defaults above
+
+It then prints the treasury's owners and threshold and the dry run's exact settings, including
+the address RpcPay will get. It broadcasts only after you type the chain name.
 
 ## License
 
